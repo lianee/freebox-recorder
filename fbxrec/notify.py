@@ -3,7 +3,8 @@ their Free Mobile account and get an identifier and a key; the SMS goes to their
 
 No app to install and nothing besides Free's servers. Credentials are POSTed as JSON (the API
 accepts it, checked 2026-10-20) so they never appear in a URL, and are stored readable by the
-service user only."""
+service user only. The text goes in the URL: in the JSON body, Free drops every accented
+character, whatever the encoding (checked on received SMS, 2026-12-09)."""
 import json
 import logging
 import os
@@ -11,6 +12,7 @@ import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 log = logging.getLogger("fbxrec")
@@ -67,8 +69,9 @@ class Sms:
         cfg = cfg or self.config()
         if not cfg:
             raise NotifyError("SMS non configuré")
-        body = json.dumps({"user": cfg["user"], "pass": cfg["key"], "msg": msg[:900]}).encode()
-        req = urllib.request.Request(API, data=body, method="POST", headers={"Content-Type": "application/json"})
+        body = json.dumps({"user": cfg["user"], "pass": cfg["key"]}).encode()
+        url = API + "?" + urllib.parse.urlencode({"msg": msg[:900]})
+        req = urllib.request.Request(url, data=body, method="POST", headers={"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=15):
                 return

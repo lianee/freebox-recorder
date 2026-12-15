@@ -170,7 +170,7 @@ Freebox) : une faille dans la page donnerait donc la main sur toute la VM.
 
 ### Alertes par SMS (abonnés Free Mobile)
 
-Un SMS arrive sur votre téléphone si un enregistrement échoue ou présente des trous, si une
+Un SMS arrive sur votre téléphone si un enregistrement échoue, est interrompu ou présente des trous, si une
 conversion en MKV échoue, ou s'il reste moins de 10 Go libres sur le disque de la Freebox.
 Aucune application à installer : le SMS passe par le service de Free Mobile, vers votre
 propre numéro.
@@ -262,6 +262,11 @@ montrer sans risque. L'autre fichier, `id_ed25519` sans extension, ne se donne j
   audio française est gardée (pas l'audiodescription ni la VO, pas de sous-titres).
 - Les horaires du guide TV sont ceux annoncés par les chaînes, souvent décalés de quelques
   minutes : gardez une marge avant et après.
+- Coupure pendant un enregistrement (VM ou Freebox redémarrée) : si le créneau n'est pas fini,
+  l'enregistrement reprend dans un second fichier « (2) ». Ce qui était déjà enregistré est
+  gardé : une fois le créneau passé, le fichier est finalisé, listé comme « interrompu » et converti.
+- Disque de la Freebox absent : le service le remonte dès qu'il répond. Un enregistrement qui
+  devait commencer l'attend jusqu'à la fin de son créneau, et un SMS prévient au bout d'une minute.
 - Format des fichiers : l'enregistrement se fait en MPEG-TS (.ts), qui résiste aux coupures.
   Quelques minutes après la fin, quand aucun enregistrement n'est en cours ni prévu dans les
   20 minutes, le fichier est converti en MKV (.mkv), lisible par les lecteurs courants (Windows,

@@ -385,7 +385,7 @@ async function refresh() {
     $("t-running").innerHTML = run.length ? "<tr><th>Dossier</th><th>Chaîne</th><th>Jusqu'à</th><th>Coupures</th><th></th></tr>" + run.map(r => `
       <tr>${td("Dossier", esc(r.name))}${td("Chaîne", logo(r.service) + esc(r.channel))}
       ${td("Jusqu'à", `<input type="time" value="${hhmm(r.end)}" data-end="${esc(r.key)}" style="width:auto"> <button data-a="end" data-key="${esc(r.key)}">Changer la fin</button>`)}
-      ${td("Coupures", r.reconnects)}${td("", (relPath(r.part) ? `<button data-play="${esc(relPath(r.part))}" data-title="${esc(r.name + " (en cours)")}">Lire</button>` : "") + `<button data-a="stop" data-key="${esc(r.key)}">Arrêter</button>`, "row-actions")}</tr>`).join("")
+      ${td("Coupures", r.disk_error ? "attend le disque de la Freebox" : r.reconnects, r.disk_error ? "bad" : "")}${td("", (relPath(r.part) ? `<button data-play="${esc(relPath(r.part))}" data-title="${esc(r.name + " (en cours)")}">Lire</button>` : "") + `<button data-a="stop" data-key="${esc(r.key)}">Arrêter</button>`, "row-actions")}</tr>`).join("")
       : `<tr><td class="muted">Aucun enregistrement en cours.</td></tr>`;
   }
   $("t-running").onclick = async e => {
@@ -406,8 +406,8 @@ async function refresh() {
     : `<tr><td class="muted">Rien de prévu dans les 7 jours.</td></tr>`);
   setTable("t-results", res.length ? "<tr><th>Dossier</th><th>Chaîne</th><th>Émission</th><th>État</th><th>Taille</th><th>Pertes</th><th></th></tr>" + res.map(r => {
     const bad = r.state !== "done" || r.gaps || r.reconnects || r.missed;
-    const loss = r.gaps == null ? "non mesuré" : (r.gaps ? `${r.gaps} trous, ${r.missing_s} s` : "aucune") + (r.reconnects && r.gaps !== 0 ? `, ${r.reconnects} coupure(s)` : "");
-    const st = r.deleted ? "supprimé" : {done: "terminé", stopped: "arrêté", failed: "échec"}[r.state] || r.state;
+    const loss = r.gaps == null ? "non mesuré" : (r.gaps ? `${r.gaps} trous, ${r.missing_s} s` : "aucune") + (r.reconnects && r.gaps !== 0 ? `, ${r.reconnects} coupure(s)` : "") + (r.cut_s >= 30 ? `, capture interrompue ${r.cut_s} s` : "") + (r.late_s >= 60 ? `, début manqué ${Math.floor(r.late_s / 60)} min` : "");
+    const st = r.deleted ? "supprimé" : {done: "terminé", stopped: "arrêté", interrupted: "interrompu", failed: "échec"}[r.state] || r.state;
     const rel = !r.deleted && relPath(r.file);
     return `<tr class="${r.deleted ? "muted" : ""}">${td("Dossier", esc(r.name))}${td("Chaîne", r.channel ? logo(r.service || (channels.find(c => c.name === r.channel) || {}).service) + esc(r.channel) : "")}${td("Émission", fmt(r.show_start))}
       ${td("État", st, r.state === "failed" ? "bad" : "")}${td("Taille", r.deleted ? "" : size(r.size))}${td("Pertes", esc(loss), bad ? "warn" : "ok")}

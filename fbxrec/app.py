@@ -14,10 +14,10 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import REPO, __version__, auth, convert, epg, notify, player, retention, update
+from . import REPO, __version__, auth, convert, disk, epg, notify, player, recover, retention, update
 from . import schedule as sch
 from .auth import Guard
-from .recorder import Recording
+from .recorder import Recording, write_result
 
 log = logging.getLogger("fbxrec")
 PLAYLIST = "http://mafreebox.freebox.fr/freeboxtv/playlist.m3u"
@@ -28,6 +28,9 @@ PLAY_IDLE_S = 120        # a paused video lets the browser stop reading: give up
 REBOOT_MARGIN_MIN = 10   # no reboot or update when a recording starts this soon (either takes ~1 min)
 CONVERT_IDLE_MIN = 20    # start a conversion only if no recording starts within this
 CONVERT_TICK_S = 60
+MOUNT_TICK_S = 30        # Freebox disk not mounted: try again this often
+CUT_ALERT_S = 30         # capture interrupted for this long in all: told (a plain reconnect takes ~6 s)
+RECOVER_RETRY_S = 600    # after a disk error while finalizing an interrupted recording
 DISK_ALERT_GB = 10       # SMS when less is free on the Freebox disk (once a day at most)
 WATCH_TICK_S = 600
 UPCOMING_DAYS = 7         # the page lists every recording of the coming week
@@ -106,14 +109,26 @@ def alert_text(info):
     what = f"« {info.get('name')} » du {datetime.fromisoformat(info['show_start']).strftime('%d/%m %Hh%M')}"
     if info.get("channel"):
         what += f" ({info['channel']})"
+    if info.get("state") == "failed" and info.get("disk_error"):
+        return f"Enregistreur TV : {what} : échec, le disque de la Freebox est resté inaccessible."
     if info.get("state") == "failed":
         return f"Enregistreur TV : {what} : échec, rien n'a été enregistré."
     bad = []
+    if info.get("late_s", 0) >= 60:
+        bad.append(f"commencé avec {info['late_s'] // 60} min de retard (disque de la Freebox inaccessible)")
+    if info.get("state") == "interrupted":
+        until = datetime.fromisoformat(info["recorded_until"]).strftime("%Hh%M")
+        bad.append(f"interrompu vers {until}" + (", puis repris dans un autre fichier" if info.get("resumed") else "")
+                   + ", la partie enregistrée est gardée")
+        if info.get("gaps") is None:
+            bad.append("trous non mesurés")
     if info.get("gaps"):
         bad.append(f"{info['gaps']} trou(s) dans l'image ({info.get('missing_s', 0)} s)")
     # a reconnect with no image missing (gaps measured at 0) is harmless: not worth a question
     if info.get("reconnects") and info.get("gaps") != 0:
         bad.append(f"{info['reconnects']} coupure(s) du flux")
+    if info.get("cut_s", 0) >= CUT_ALERT_S:
+        bad.append(f"{info['cut_s']} s manquantes (capture interrompue)")
     if info.get("stalls"):
         bad.append(f"{info['stalls']} blocage(s) du disque")
     return f"Enregistreur TV : {what} : " + ", ".join(bad) + "." if bad else None
@@ -126,6 +141,9 @@ class Daemon:
         self.instant = Store(os.path.join(data_dir, "instant.json"))
         # end moved on a running scheduled recording, by occurrence key: survives a restart
         self.ends = Store(os.path.join(data_dir, "end_overrides.json"))
+        # recordings in progress, by file: what a crash leaves there is finalized by recover_step
+        self.active = Store(os.path.join(data_dir, "active.json"))
+        self.recover_after = 0.0
         self.results = os.path.join(data_dir, "results.jsonl")
         self.out_root, self.tick, self.now = out_root, tick, now
         self.running = {}   # occurrence key -> Recording
@@ -241,7 +259,8 @@ class Daemon:
                     [(o, True) for o in instant if o.start <= now]:
                 if o.key not in self.started:
                     self.started.add(o.key)
-                    rec = Recording(o, self.out_root, self.results, self.now, self.on_result)
+                    rec = Recording(o, self.out_root, self.results, self.now, self.on_result, self.active,
+                                    self.on_disk_wait)
                     if o.key in ends:
                         rec.set_end(ends[o.key])
                     rec.info["instant"] = is_instant
@@ -311,6 +330,13 @@ class Daemon:
         if msg:
             self.sms.alert(msg)
 
+    def on_disk_wait(self, info):
+        self.sms.alert(f"Enregistreur TV : le disque de la Freebox est inaccessible, « {info['name']} » "
+                       f"({info['channel']}) ne s'enregistre pas. Nouvel essai jusqu'à la fin du créneau.")
+
+    def mount_step(self):
+        disk.remount(self.out_root)
+
     def check_disk(self):
         try:
             st = os.statvfs(self.out_root)
@@ -339,6 +365,78 @@ class Daemon:
                 self.moved_alerted.add(o.key)
                 self.sms.alert(f"Enregistreur TV : « {o.name} » du {o.show_start.strftime('%d/%m')} est déplacé, "
                                f"enregistrement à {shown.astimezone(sch.TZ).strftime('%Hh%M')} (guide TV).")
+
+    def recover_step(self):
+        """Finalize the recordings cut by a crash once nothing records and their slot is over
+        (see recover.py). Runs again and again: the Freebox disk may be mounted late."""
+        if time.monotonic() < self.recover_after or self.busy(CONVERT_IDLE_MIN):
+            return
+        # step() removes these at their end: until then the slot is not over
+        if self.instant.all() or self.ends.all():
+            return
+        if disk.missing(self.out_root) or not os.path.isdir(self.out_root):   # disk not mounted: conclude nothing
+            return
+        try:
+            known = {e["id"]: e["info"] for e in self.active.all()}
+        except (ValueError, KeyError, TypeError) as e:
+            log.error("active.json unreadable (%s), reset: file names are used instead", e)
+            self.active._write([])
+            known = {}
+        try:
+            found = set(known) | recover.orphan_bases(self.out_root)
+            # read after the files: a recording is in self.running before it creates any
+            live = {r.base for r in list(self.running.values()) if r.is_alive()}
+            for base in sorted(found - live):
+                self.recover_one(base, known.get(base), found)
+        except OSError as e:
+            log.warning("interrupted recordings: %s, retried in %d s", e, RECOVER_RETRY_S)
+            self.recover_after = time.monotonic() + RECOVER_RETRY_S
+
+    def recover_one(self, base, entry, found):
+        keys, files = self.reported()
+        info = entry or recover.describe(base, self.store.all(), self.adjust)
+        if info is None:
+            return
+        if entry and base in files and not recover.parts_of(base):
+            self.active.delete(base)   # cut between its result and the end of its journal entry
+            return
+        if recover.resumed(base, files | found):
+            info = dict(info, resumed=True)
+        done = recover.finalize(base, info)
+        if done == "wait":
+            return
+        if not done and entry and info["key"] not in keys and not info.get("resumed"):
+            done = dict(info, state="failed", file=None, segments=0)
+        if done:
+            write_result(self.results, done)
+            log.info("recovered %s: %s", base, done)
+            self.on_result(done)
+        if entry:
+            self.active.delete(base)
+
+    def reported(self):
+        """Occurrence keys and file bases already in the results."""
+        keys, files = set(), set()
+        if os.path.exists(self.results):
+            with open(self.results) as f:
+                for line in f:
+                    try:
+                        r = json.loads(line)
+                    except ValueError:   # cut by the crash: that recording is at worst reported twice
+                        continue
+                    keys.add(r.get("key"))
+                    if r.get("file"):
+                        files.add(r["file"].rsplit(".", 1)[0])
+        return keys - {None}, files
+
+    def idle_step(self):
+        """One thread for both, so a file is never converted while it is being finalized."""
+        try:
+            self.recover_step()
+        except Exception:   # must not block the conversions
+            log.exception("recovery of interrupted recordings failed")
+        if os.environ.get("FBXREC_CONVERT", "1") == "1":   # 0: keep .ts files (e.g. a consumer reads .ts)
+            self.convert_step()
 
     def convert_step(self):
         """Convert at most one finished .ts to .mkv, only while nothing records. True if one was done."""
@@ -752,10 +850,10 @@ def main():
     d = Daemon(data, out)
     d.refresh_channels()
     loops = [(d.step, d.tick, "scheduler step", False), (d.watch_step, WATCH_TICK_S, "watch step", False),
+             (d.mount_step, MOUNT_TICK_S, "disk mount", False),
              (d.guide.fetch_one, epg.FETCH_INTERVAL_S, "guide fetch", False),
-             (d.refresh_channels, 86400, "playlist refresh", True)]
-    if os.environ.get("FBXREC_CONVERT", "1") == "1":   # 0: keep .ts files (e.g. a consumer reads .ts)
-        loops.append((d.convert_step, CONVERT_TICK_S, "conversion step", True))
+             (d.refresh_channels, 86400, "playlist refresh", True),
+             (d.idle_step, CONVERT_TICK_S, "recovery and conversion step", True)]
     for fn, every, what, first_wait in loops:
         threading.Thread(target=forever, args=(fn, every, what, first_wait), daemon=True).start()
     guard = Guard(pw_file)

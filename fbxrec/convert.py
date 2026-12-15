@@ -15,7 +15,7 @@ import re
 import subprocess
 import time
 
-from .recorder import FFMPEG
+from .recorder import FFMPEG, video_pts
 from .player import duration
 
 log = logging.getLogger("fbxrec")
@@ -81,7 +81,7 @@ def convert(ts, should_stop=lambda: False, poll_s=5):
                 _remove(tmp)
                 raise Interrupted(f"{ts}: interrupted") from None
     got = duration(tmp) if proc.returncode == 0 else None
-    if got is None or abs(got - want) > TOLERANCE_S:
+    if got is None or abs(got - want) > TOLERANCE_S and not same_video(ts, tmp):
         _remove(tmp)
         last = [l for l in err.splitlines() if "Number of bands" not in l][-1:]
         raise ConvertError(f"{ts}: rc={proc.returncode}, duration {got} vs {want}, {last}")
@@ -89,6 +89,19 @@ def convert(ts, should_stop=lambda: False, poll_s=5):
     os.remove(ts)
     log.info("converted %s (%.0f s)", mkv, got)
     return mkv
+
+
+def same_video(ts, mkv):
+    """Every timestamped picture of the TS is in the MKV (the video is copied). Needed when the
+    durations differ: a recording made of several parts restarts its clock at each one, and the
+    duration read from the TS is then about that of the last part (2026-12-09: 169 s for 208 s)."""
+    try:
+        a, b = len(video_pts(ts)), len(video_pts(mkv))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log.warning("conversion check: %s", e)
+        return False
+    log.info("conversion check: %d pictures in the TS, %d in the MKV", a, b)
+    return a > 0 and a == b
 
 
 def _remove(p):

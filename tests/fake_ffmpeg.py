@@ -6,6 +6,7 @@ FAKE_NOFRA=1: first call fails like ffmpeg when the fra audio map matches nothin
 FAKE_LOG: file where each command line is appended.
 FAKE_CONVERT=fail|slow: MKV conversion exits 1, or runs 30 s (default: writes the output, exits 0)
 FAKE_MKV_DURATION: duration ffprobe reports for a .mkv.tmp (default: same as any file)
+FAKE_MKV_CUT=1: the .mkv.tmp holds fewer pictures than the TS
 FAKE_STALL_ONCE=<marker>: first capture writes a little, then hangs ignoring SIGTERM
   (like ffmpeg when the Freebox disk share stalls and the RTSP input dies, 2026-10-18)."""
 import os, signal, sys, time, json
@@ -16,6 +17,9 @@ if os.environ.get("FAKE_LOG"):
 if os.path.basename(sys.argv[0]).startswith("fake_ffprobe"):
     if "format=duration" in args:
         print(os.environ.get("FAKE_MKV_DURATION", "5400.5") if args[-1].endswith(".mkv.tmp") else "5400.5")
+        sys.exit(0)
+    if args[-1].endswith(".mkv.tmp") and os.environ.get("FAKE_MKV_CUT"):
+        print(0)
         sys.exit(0)
     for t in (0, 0.04, 0.08, 5.08, 5.12):   # one 5 s gap
         print(t)

@@ -52,9 +52,17 @@ class Convert(unittest.TestCase):
 
     def test_duration_mismatch_keeps_ts(self):
         os.environ["FAKE_MKV_DURATION"] = "128.9"   # ffmpeg 5.1 stopping at a damaged packet
+        os.environ["FAKE_MKV_CUT"] = "1"
+        self.addCleanup(os.environ.pop, "FAKE_MKV_CUT")
         with self.assertRaises(convert.ConvertError):
             convert.convert(self.ts)
         self.assertEqual(self.files(), ["2026-10-19 18h40 - France 2.ts"])
+
+    def test_several_parts_wrong_ts_duration(self):
+        # the clock restarts at each part: the TS duration is wrong, the MKV has every picture
+        os.environ["FAKE_MKV_DURATION"] = "5600.0"
+        convert.convert(self.ts)
+        self.assertEqual(self.files(), ["2026-10-19 18h40 - France 2.mkv"])
 
     def test_ffmpeg_failure_keeps_ts(self):
         os.environ["FAKE_CONVERT"] = "fail"

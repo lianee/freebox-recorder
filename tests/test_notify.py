@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -30,7 +31,10 @@ class FakeFree:
 
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-                outer.reqs.append((self.path, self.headers.get("Content-Type"), json.loads(body)))
+                path, _, query = self.path.partition("?")
+                # like Free: only a text in the URL keeps its accents
+                outer.reqs.append((path, self.headers.get("Content-Type"), json.loads(body),
+                                   urllib.parse.parse_qs(query).get("msg", [""])[0]))
                 self.send_response(outer.status)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
@@ -66,10 +70,12 @@ class Sms(Base):
     def test_save_send(self):
         self.sms.save(**GOOD)
         self.assertEqual(stat.S_IMODE(os.stat(self.sms.path).st_mode), 0o600)
-        self.sms.send("bonjour")
-        path, ctype, body = self.free.reqs[0]
+        text = "échec à 20h04 & « fin » + 100 % #1"
+        self.sms.send(text)
+        path, ctype, body, msg = self.free.reqs[0]
         self.assertEqual((path, ctype), ("/sendmsg", "application/json"))   # credentials not in the URL
-        self.assertEqual(body, {"user": GOOD["user"], "pass": GOOD["key"], "msg": "bonjour"})
+        self.assertEqual(body, {"user": GOOD["user"], "pass": GOOD["key"]})
+        self.assertEqual(msg, text)
 
     def test_validation(self):
         for user, key in (("1234567", "abcdef"), ("123456789", "abcdef"), ("1234567a", "abcdef"), (12345678, "abcdef"),
@@ -132,7 +138,7 @@ class DaemonAlerts(Base):
         rec.stopped.set()           # nothing recorded: state failed
         rec.start()
         rec.join(10)
-        self.assertIn("échec", self.free.wait(1)[0][2]["msg"])
+        self.assertIn("échec", self.free.wait(1)[0][3])
 
     def test_disk_once_a_day(self):
         os.makedirs(self.d.out_root)
@@ -144,7 +150,7 @@ class DaemonAlerts(Base):
             app.DISK_ALERT_GB = old
         time.sleep(0.3)
         self.assertEqual(len(self.free.wait(1)), 1)
-        self.assertIn("Go libres", self.free.reqs[0][2]["msg"])
+        self.assertIn("Go libres", self.free.reqs[0][3])
 
 
 class ApiSms(Base):
@@ -165,7 +171,7 @@ class ApiSms(Base):
     def test_set_test_delete(self):
         st, _ = self.req("POST", "/api/settings/sms", GOOD)
         self.assertEqual(st, 200)
-        self.assertIn("activées", self.free.reqs[0][2]["msg"])      # a real SMS before saving
+        self.assertIn("activées", self.free.reqs[0][3])      # a real SMS before saving
         st, s = self.req("GET", "/api/settings")
         self.assertEqual(s["sms"], {"configured": True, "user": "12****78"})
         self.assertNotIn(GOOD["key"], json.dumps(s))
